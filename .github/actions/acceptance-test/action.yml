@@ -11,21 +11,25 @@ inputs:
 runs:
   using: composite
   steps:
-    - run: |
-        echo "Set timeouts: ${{ inputs.timeouts }}"
-      shell: bash
+    - shell: bash
+      env:
+        TIMEOUTS: ${{ inputs.timeouts }}
+      run: |
+        echo "Set timeouts: $TIMEOUTS"
 
     - name: Checkout pass-docker
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         repository: eclipse-pass/pass-docker
         path: pass-docker
+        persist-credentials: false
 
     - name: Checkout pass-acceptance-testing
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         repository: eclipse-pass/pass-acceptance-testing
         path: pass-acceptance-testing
+        persist-credentials: false
 
     - name: Run pass-docker
       shell: bash
@@ -50,6 +54,8 @@ runs:
     - name: Run acceptance tests
       shell: bash
       working-directory: pass-acceptance-testing
+      env:
+        TIMEOUTS: ${{ inputs.timeouts }}
       run: |
         yarn install --frozen-lockfile
         npx testcafe \
@@ -57,9 +63,9 @@ runs:
           --hostname localhost \
           --base-url http://localhost:8080 \
           tests/*Tests.js \
-          --selector-timeout ${{ inputs.timeouts}} \
-          --assertion-timeout ${{ inputs.timeouts}} \
-          --ajax-request-timeout ${{ inputs.timeouts}}
+          --selector-timeout "$TIMEOUTS" \
+          --assertion-timeout "$TIMEOUTS" \
+          --ajax-request-timeout "$TIMEOUTS"
 
     - name: Stop pass-docker
       if: always()
