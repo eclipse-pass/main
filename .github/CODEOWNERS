@@ -1,0 +1,4 @@
+# Workflows, build configuration and tooling need review from the PASS committers.
+/.github/   @eclipse-pass/technology-pass-committers
+/tools/     @eclipse-pass/technology-pass-committers
+/pom.xml    @eclipse-pass/technology-pass-committers

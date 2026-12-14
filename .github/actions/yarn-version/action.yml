@@ -22,9 +22,9 @@ runs:
       run: |
         yarn install --frozen-lockfile
         yarn config set version-git-tag false
-        yarn version --new-version $RELEASE
+        yarn version --new-version "$RELEASE"
         git commit --allow-empty -am "Update version to $RELEASE"
         if [ "$SKIP_TAG" == "false" ]; then
           echo "Tagging yarn version $RELEASE"
-          git tag $RELEASE
+          git tag "$RELEASE"
         fi

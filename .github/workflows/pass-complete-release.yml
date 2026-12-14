@@ -11,9 +11,14 @@ on:
         description: 'Next dev version'
         required: true
 
+permissions:
+  contents: read
+
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # push to this repository
     env:
       RELEASE: ${{ inputs.releaseversion }}
       NEXT: ${{ inputs.nextversion }}
@@ -45,8 +50,8 @@ jobs:
 
       - name: Configure git user
         run: |
-          git config --global user.name ${{ github.actor }}
-          git config --global user.email "${{ github.actor }}@users.noreply.github.com"
+          git config --global user.name "$GITHUB_ACTOR"
+          git config --global user.email "$GITHUB_ACTOR@users.noreply.github.com"
 
       - name: Create combined module
         run: |
