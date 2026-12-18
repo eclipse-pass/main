@@ -77,7 +77,7 @@
     <tidy-maven-plugin.version>1.4.1</tidy-maven-plugin.version>
     <cyclonedx-maven-plugin.version>2.9.3</cyclonedx-maven-plugin.version>
 
-    <checkstyle.version>8.41.1</checkstyle.version>
+    <checkstyle.version>14.5.0</checkstyle.version>
     <duraspace-codestyle.version>1.1.0</duraspace-codestyle.version>
 
     <sonar-maven-plugin.version>5.8.0.7211</sonar-maven-plugin.version>
