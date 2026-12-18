@@ -62,7 +62,7 @@
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
     <!-- Plugin versions -->
-    <build-helper-maven-plugin.version>3.6.2</build-helper-maven-plugin.version>
+    <build-helper-maven-plugin.version>3.9.0</build-helper-maven-plugin.version>
     <docker-maven-plugin.version>0.49.0</docker-maven-plugin.version>
     <maven-checkstyle-plugin.version>3.6.0</maven-checkstyle-plugin.version>
     <maven-compiler-plugin.version>3.15.0</maven-compiler-plugin.version>
