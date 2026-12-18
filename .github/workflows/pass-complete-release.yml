@@ -23,6 +23,19 @@ jobs:
       RELEASE: ${{ inputs.releaseversion }}
       NEXT: ${{ inputs.nextversion }}
     steps:
+      - name: Validate version inputs
+        run: |
+          release_re='^[0-9]+\.[0-9]+\.[0-9]+(-RC[0-9]+)?$'
+          next_re='^[0-9]+\.[0-9]+\.[0-9]+(-RC[0-9]+|-SNAPSHOT)?$'
+          if ! [[ "$RELEASE" =~ $release_re ]]; then
+            echo "::error::releaseversion must look like 2.2.0 or 2.2.0-RC1"
+            exit 1
+          fi
+          if ! [[ "$NEXT" =~ $next_re ]]; then
+            echo "::error::nextversion must look like 2.3.0-SNAPSHOT, 2.2.0-RC2 or 2.3.0"
+            exit 1
+          fi
+
       - name: Checkout main
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -46,7 +59,12 @@ jobs:
       - name: Get the artifact from the main POM
         working-directory: main
         run: |
-          echo "ARTIFACT=`mvn help:evaluate -Dexpression=project.artifactId -q -DforceStdout`" >> $GITHUB_ENV
+          artifact="$(mvn help:evaluate -Dexpression=project.artifactId -q -DforceStdout)"
+          if ! [[ "$artifact" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::The artifactId read from the POM is not a plain name"
+            exit 1
+          fi
+          echo "ARTIFACT=$artifact" >> "$GITHUB_ENV"
 
       - name: Configure git user
         run: |
@@ -59,14 +77,23 @@ jobs:
           cp main/pom.xml combined
           sed -i '/<\/developers>/a <modules><module>pass-core</module><module>pass-support</module></modules>' combined/pom.xml
 
-      - name: Checkout all released PASS repos
+      # The PAT is read from GIT_PAT only in the steps that clone or push. It is never written
+      # into a clone's remote URL or .git/config.
+      - name: Configure git credential helper for the release PAT
         run: |
-          git clone https://${{ secrets.JAVA_RELEASE_PAT }}@github.com/eclipse-pass/pass-core.git combined/pass-core
-          git clone https://${{ secrets.JAVA_RELEASE_PAT }}@github.com/eclipse-pass/pass-support.git combined/pass-support
-          git clone https://${{ secrets.JAVA_RELEASE_PAT }}@github.com/eclipse-pass/pass-ui.git combined/pass-ui
-          git clone https://${{ secrets.JAVA_RELEASE_PAT }}@github.com/eclipse-pass/pass-acceptance-testing.git combined/pass-acceptance-testing
-          git clone https://${{ secrets.JAVA_RELEASE_PAT }}@github.com/eclipse-pass/pass-docker.git combined/pass-docker
-          git clone https://${{ secrets.JAVA_RELEASE_PAT }}@github.com/eclipse-pass/pass-documentation.git combined/pass-documentation
+          git config --global credential.https://github.com.helper \
+            '!f() { test "$1" = get || exit 0; test -n "$GIT_PAT" || exit 0; echo username=x-access-token; echo "password=$GIT_PAT"; }; f'
+
+      - name: Checkout all released PASS repos
+        env:
+          GIT_PAT: ${{ secrets.JAVA_RELEASE_PAT }}
+        run: |
+          git clone https://github.com/eclipse-pass/pass-core.git combined/pass-core
+          git clone https://github.com/eclipse-pass/pass-support.git combined/pass-support
+          git clone https://github.com/eclipse-pass/pass-ui.git combined/pass-ui
+          git clone https://github.com/eclipse-pass/pass-acceptance-testing.git combined/pass-acceptance-testing
+          git clone https://github.com/eclipse-pass/pass-docker.git combined/pass-docker
+          git clone https://github.com/eclipse-pass/pass-documentation.git combined/pass-documentation
 
       - name: Setup Node & pnpm
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -80,30 +107,71 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.JAVA_RELEASE_PAT }}
 
-      - name: Check for Release tags
+      # First proves that a push with the credentials above is accepted, before anything is built or
+      # published. One repository (pass-core) is enough to show that the credential helper works.
+      # `git push --dry-run` authenticates against the remote but sends nothing, and the branch name
+      # below is never created.
+      # Then asks each remote whether the release tag exists (git ls-remote exit 0 = exists, 2 = absent,
+      # anything else is an error and fails the job). A repository that already has the tag has its
+      # release steps skipped. The Java repositories are verified together in the next step.
+      - name: Check push access and for Release tags
+        env:
+          GIT_PAT: ${{ secrets.JAVA_RELEASE_PAT }}
         run: |
-          (cd main && echo "MAIN_TAG_EXISTS=$(git tag -l "$RELEASE")" >> $GITHUB_ENV)
-          (cd combined/pass-core && echo "PASS_CORE_TAG_EXISTS=$(git tag -l "$RELEASE")" >> $GITHUB_ENV)
-          (cd combined/pass-support && echo "PASS_SUPPORT_TAG_EXISTS=$(git tag -l "$RELEASE")" >> $GITHUB_ENV)
-          (cd combined/pass-ui && echo "PASS_UI_TAG_EXISTS=$(git tag -l "$RELEASE")" >> $GITHUB_ENV)
-          (cd combined/pass-acceptance-testing && echo "PASS_ACCPT_TEST_TAG_EXISTS=$(git tag -l "$RELEASE")" >> $GITHUB_ENV)
-          (cd combined/pass-docker && echo "PASS_DOCKER_TAG_EXISTS=$(git tag -l "$RELEASE")" >> $GITHUB_ENV)
-          (cd combined/pass-documentation && echo "PASS_DOCUMENTATION_TAG_EXISTS=$(git tag -l "$RELEASE")" >> $GITHUB_ENV)
-                    
-      - name: Create aggregate tag env vars
-        run: |
-          echo "ALL_JAVA_REPOS_TAG_EXISTS=${{ env.MAIN_TAG_EXISTS && env.PASS_CORE_TAG_EXISTS && env.PASS_SUPPORT_TAG_EXISTS }}" >> $GITHUB_ENV
+          if ! git -C combined/pass-core push --dry-run origin HEAD:refs/heads/push-access-check > /dev/null 2>&1; then
+            echo "::error::Cannot authenticate for pushing to pass-core"
+            exit 1
+          fi
 
-      # Note that the Java Repositories uses --force on tagging and pushing tagging.  This is to cover the case where
-      # there is a failure during the Push commits and tags step, then the workflow is re-run, we will update any tag
-      # that made it to the remote to the new commit created when updating the version.
+          check_tag() { # $1 = directory, $2 = variable name, $3 = repository name
+            local rc=0
+            git -C "$1" ls-remote --exit-code --tags origin "refs/tags/$RELEASE" > /dev/null 2>&1 || rc=$?
+            case "$rc" in
+              0) printf -v "$2" '%s' true ;;
+              2) printf -v "$2" '%s' "" ;;
+              *) echo "::error::Could not check tags in $3 (git exit code $rc)"; exit 1 ;;
+            esac
+            echo "$2=${!2}" >> "$GITHUB_ENV"
+          }
+          check_tag main MAIN_TAG_EXISTS main
+          check_tag combined/pass-core PASS_CORE_TAG_EXISTS pass-core
+          check_tag combined/pass-support PASS_SUPPORT_TAG_EXISTS pass-support
+          check_tag combined/pass-ui PASS_UI_TAG_EXISTS pass-ui
+          check_tag combined/pass-acceptance-testing PASS_ACCPT_TEST_TAG_EXISTS pass-acceptance-testing
+          check_tag combined/pass-docker PASS_DOCKER_TAG_EXISTS pass-docker
+          check_tag combined/pass-documentation PASS_DOCUMENTATION_TAG_EXISTS pass-documentation
+
+      # The Java repositories (main, pass-core, pass-support) are released together, so they must
+      # all be in the same state. All tagged: skip their release steps. None tagged: release them.
+      # Mixed: stop here, because a half-released set needs a manual clean-up first.
+      - name: Verify the release state of the Java Repositories
+        run: |
+          with_tag=""
+          without_tag=""
+          classify() { # $1 = repository name, $2 = "true" when the tag exists
+            if [ -n "$2" ]; then with_tag="$with_tag $1"; else without_tag="$without_tag $1"; fi
+          }
+          classify main "$MAIN_TAG_EXISTS"
+          classify pass-core "$PASS_CORE_TAG_EXISTS"
+          classify pass-support "$PASS_SUPPORT_TAG_EXISTS"
+          if [ -z "$without_tag" ]; then
+            echo "::notice::Tag $RELEASE exists in all Java Repositories. Their release steps are skipped."
+            echo "ALL_JAVA_REPOS_TAG_EXISTS=true" >> "$GITHUB_ENV"
+          elif [ -z "$with_tag" ]; then
+            echo "No Java Repository has tag $RELEASE. The Java release steps will run."
+            echo "ALL_JAVA_REPOS_TAG_EXISTS=" >> "$GITHUB_ENV"
+          else
+            echo "::error::The Java Repositories are only partly released. Tag $RELEASE exists in:$with_tag but not in:$without_tag. Delete the tag and the GitHub release for $RELEASE in the repositories that have them, then re-run this workflow."
+            exit 1
+          fi
+
       - name: Set Release/commit/tag ~ Java Repositories
         if: ${{ ! env.ALL_JAVA_REPOS_TAG_EXISTS }}
         run: |
-          (cd main && mvn versions:set -B -ntp -DnewVersion=$RELEASE && git commit --allow-empty -am "Update version to $RELEASE" && git tag --force $RELEASE)
-          (cd combined && mvn versions:set -B -ntp -DnewVersion=$RELEASE)
-          (cd combined/pass-core && git commit --allow-empty -am "Update version to $RELEASE" && git tag --force $RELEASE)
-          (cd combined/pass-support && git commit --allow-empty -am "Update version to $RELEASE" && git tag --force $RELEASE)
+          (cd main && mvn versions:set -B -ntp -DnewVersion="$RELEASE" && git commit --allow-empty -am "Update version to $RELEASE" && git tag "$RELEASE")
+          (cd combined && mvn versions:set -B -ntp -DnewVersion="$RELEASE")
+          (cd combined/pass-core && git commit --allow-empty -am "Update version to $RELEASE" && git tag "$RELEASE")
+          (cd combined/pass-support && git commit --allow-empty -am "Update version to $RELEASE" && git tag "$RELEASE")
 
       - name: Release Java modules
         if: ${{ ! env.ALL_JAVA_REPOS_TAG_EXISTS }}
@@ -118,31 +186,31 @@ jobs:
       - name: Push Release Docker images to GHCR ~ Java Repositories
         if: ${{ ! env.ALL_JAVA_REPOS_TAG_EXISTS }}
         run: |
-          docker push ghcr.io/eclipse-pass/pass-core-main:$RELEASE
-          docker push ghcr.io/eclipse-pass/deposit-services-core:$RELEASE
-          docker push ghcr.io/eclipse-pass/pass-notification-service:$RELEASE
-          docker push ghcr.io/eclipse-pass/jhu-grant-loader:$RELEASE
-          docker push ghcr.io/eclipse-pass/pass-journal-loader:$RELEASE
-          docker push ghcr.io/eclipse-pass/pass-nihms-loader:$RELEASE
-          docker push ghcr.io/eclipse-pass/pass-nihms-token-refresh:$RELEASE
+          docker push "ghcr.io/eclipse-pass/pass-core-main:$RELEASE"
+          docker push "ghcr.io/eclipse-pass/deposit-services-core:$RELEASE"
+          docker push "ghcr.io/eclipse-pass/pass-notification-service:$RELEASE"
+          docker push "ghcr.io/eclipse-pass/jhu-grant-loader:$RELEASE"
+          docker push "ghcr.io/eclipse-pass/pass-journal-loader:$RELEASE"
+          docker push "ghcr.io/eclipse-pass/pass-nihms-loader:$RELEASE"
+          docker push "ghcr.io/eclipse-pass/pass-nihms-token-refresh:$RELEASE"
 
       - name: Copy Release SBOMs ~ Java Repositories
         if: ${{ ! env.ALL_JAVA_REPOS_TAG_EXISTS }}
         run: |
-          cp combined/pass-core/target/classes/META-INF/sbom/application.cdx.json pass-core-main-$RELEASE-cyclonedx-sbom.json
-          cp combined/pass-support/pass-data-client/target/classes/META-INF/sbom/application.cdx.json pass-data-client-$RELEASE-cyclonedx-sbom.json
-          cp combined/pass-support/pass-deposit-services/deposit-core/target/classes/META-INF/sbom/application.cdx.json deposit-core-$RELEASE-cyclonedx-sbom.json
-          cp combined/pass-support/pass-grant-loader/target/classes/META-INF/sbom/application.cdx.json pass-grant-loader-$RELEASE-cyclonedx-sbom.json
-          cp combined/pass-support/pass-journal-loader/pass-journal-loader-nih/target/classes/META-INF/sbom/application.cdx.json pass-journal-loader-nih-$RELEASE-cyclonedx-sbom.json
-          cp combined/pass-support/pass-nihms-loader/nihms-data-harvest/target/classes/META-INF/sbom/application.cdx.json nihms-data-harvest-$RELEASE-cyclonedx-sbom.json
-          cp combined/pass-support/pass-nihms-loader/nihms-data-transform-load/target/classes/META-INF/sbom/application.cdx.json nihms-data-transform-load-$RELEASE-cyclonedx-sbom.json
-          cp combined/pass-support/pass-notification-service/target/classes/META-INF/sbom/application.cdx.json pass-notification-service-$RELEASE-cyclonedx-sbom.json
+          cp combined/pass-core/target/classes/META-INF/sbom/application.cdx.json "pass-core-main-$RELEASE-cyclonedx-sbom.json"
+          cp combined/pass-support/pass-data-client/target/classes/META-INF/sbom/application.cdx.json "pass-data-client-$RELEASE-cyclonedx-sbom.json"
+          cp combined/pass-support/pass-deposit-services/deposit-core/target/classes/META-INF/sbom/application.cdx.json "deposit-core-$RELEASE-cyclonedx-sbom.json"
+          cp combined/pass-support/pass-grant-loader/target/classes/META-INF/sbom/application.cdx.json "pass-grant-loader-$RELEASE-cyclonedx-sbom.json"
+          cp combined/pass-support/pass-journal-loader/pass-journal-loader-nih/target/classes/META-INF/sbom/application.cdx.json "pass-journal-loader-nih-$RELEASE-cyclonedx-sbom.json"
+          cp combined/pass-support/pass-nihms-loader/nihms-data-harvest/target/classes/META-INF/sbom/application.cdx.json "nihms-data-harvest-$RELEASE-cyclonedx-sbom.json"
+          cp combined/pass-support/pass-nihms-loader/nihms-data-transform-load/target/classes/META-INF/sbom/application.cdx.json "nihms-data-transform-load-$RELEASE-cyclonedx-sbom.json"
+          cp combined/pass-support/pass-notification-service/target/classes/META-INF/sbom/application.cdx.json "pass-notification-service-$RELEASE-cyclonedx-sbom.json"
 
       - name: Set Snapshot/commit ~ Java Repositories
         if: ${{ ! env.ALL_JAVA_REPOS_TAG_EXISTS }}
         run: |
-          (cd main && mvn versions:set -B -ntp -DallowSnapshots=true -DnewVersion=$NEXT && git commit --allow-empty -am "Update version to $NEXT")
-          (cd combined && mvn versions:set -B -ntp -DallowSnapshots=true -DnewVersion=$NEXT)
+          (cd main && mvn versions:set -B -ntp -DallowSnapshots=true -DnewVersion="$NEXT" && git commit --allow-empty -am "Update version to $NEXT")
+          (cd combined && mvn versions:set -B -ntp -DallowSnapshots=true -DnewVersion="$NEXT")
           (cd combined/pass-core && git commit --allow-empty -am "Update version to $NEXT")
           (cd combined/pass-support && git commit --allow-empty -am "Update version to $NEXT")
 
@@ -159,38 +227,37 @@ jobs:
       - name: Push Snapshot Docker images to GHCR ~ Java Repositories
         if: ${{ ! env.ALL_JAVA_REPOS_TAG_EXISTS }}
         run: |
-          docker push ghcr.io/eclipse-pass/pass-core-main:$NEXT
-          docker push ghcr.io/eclipse-pass/deposit-services-core:$NEXT
-          docker push ghcr.io/eclipse-pass/pass-notification-service:$NEXT
-          docker push ghcr.io/eclipse-pass/jhu-grant-loader:$NEXT
-          docker push ghcr.io/eclipse-pass/pass-journal-loader:$NEXT
-          docker push ghcr.io/eclipse-pass/pass-nihms-loader:$NEXT
-          docker push ghcr.io/eclipse-pass/pass-nihms-token-refresh:$NEXT
+          docker push "ghcr.io/eclipse-pass/pass-core-main:$NEXT"
+          docker push "ghcr.io/eclipse-pass/deposit-services-core:$NEXT"
+          docker push "ghcr.io/eclipse-pass/pass-notification-service:$NEXT"
+          docker push "ghcr.io/eclipse-pass/jhu-grant-loader:$NEXT"
+          docker push "ghcr.io/eclipse-pass/pass-journal-loader:$NEXT"
+          docker push "ghcr.io/eclipse-pass/pass-nihms-loader:$NEXT"
+          docker push "ghcr.io/eclipse-pass/pass-nihms-token-refresh:$NEXT"
 
       - name: Push the commits and tags ~ Java Repositories
         if: ${{ ! env.ALL_JAVA_REPOS_TAG_EXISTS }}
+        env:
+          GIT_PAT: ${{ secrets.JAVA_RELEASE_PAT }}
         run: |
-          (cd main && git push --atomic origin main --force $RELEASE)
-          (cd combined/pass-core && git push --atomic origin main --force $RELEASE)
-          (cd combined/pass-support && git push --atomic origin main --force $RELEASE)
+          (cd main && git push --atomic origin main "refs/tags/$RELEASE")
+          (cd combined/pass-core && git push --atomic origin main "refs/tags/$RELEASE")
+          (cd combined/pass-support && git push --atomic origin main "refs/tags/$RELEASE")
 
       - name: Create GitHub main release ~ Java Repositories
         if: ${{ ! env.ALL_JAVA_REPOS_TAG_EXISTS }}
         run: |
-          gh release delete "$RELEASE" --repo=eclipse-pass/main || true
           gh release create "$RELEASE" --repo=eclipse-pass/main --generate-notes
-          gh release delete "$RELEASE" --repo=eclipse-pass/pass-core || true
           gh release create "$RELEASE" --repo=eclipse-pass/pass-core --generate-notes
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-core pass-core-main-$RELEASE-cyclonedx-sbom.json
-          gh release delete "$RELEASE" --repo=eclipse-pass/pass-support || true
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-core "pass-core-main-$RELEASE-cyclonedx-sbom.json"
           gh release create "$RELEASE" --repo=eclipse-pass/pass-support --generate-notes
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support pass-data-client-$RELEASE-cyclonedx-sbom.json
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support deposit-core-$RELEASE-cyclonedx-sbom.json
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support pass-grant-loader-$RELEASE-cyclonedx-sbom.json
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support pass-journal-loader-nih-$RELEASE-cyclonedx-sbom.json
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support nihms-data-harvest-$RELEASE-cyclonedx-sbom.json
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support nihms-data-transform-load-$RELEASE-cyclonedx-sbom.json
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support pass-notification-service-$RELEASE-cyclonedx-sbom.json
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support "pass-data-client-$RELEASE-cyclonedx-sbom.json"
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support "deposit-core-$RELEASE-cyclonedx-sbom.json"
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support "pass-grant-loader-$RELEASE-cyclonedx-sbom.json"
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support "pass-journal-loader-nih-$RELEASE-cyclonedx-sbom.json"
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support "nihms-data-harvest-$RELEASE-cyclonedx-sbom.json"
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support "nihms-data-transform-load-$RELEASE-cyclonedx-sbom.json"
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-support "pass-notification-service-$RELEASE-cyclonedx-sbom.json"
         env:
           GITHUB_TOKEN: ${{ secrets.JAVA_RELEASE_PAT }}
 
@@ -213,8 +280,8 @@ jobs:
       - name: Push Release Docker images to GHCR ~ pass-ui
         if: ${{ ! env.PASS_UI_TAG_EXISTS }}
         run: |
-          docker push ghcr.io/eclipse-pass/pass-ui:$RELEASE
-          cp combined/pass-ui/pass-ui-$RELEASE-cyclonedx-sbom.json pass-ui-$RELEASE-cyclonedx-sbom.json
+          docker push "ghcr.io/eclipse-pass/pass-ui:$RELEASE"
+          cp "combined/pass-ui/pass-ui-$RELEASE-cyclonedx-sbom.json" "pass-ui-$RELEASE-cyclonedx-sbom.json"
 
       - name: Set Snapshot/commit ~ pass-ui
         if: ${{ ! env.PASS_UI_TAG_EXISTS }}
@@ -234,17 +301,19 @@ jobs:
 
       - name: Push Snapshot Docker images to GHCR ~ pass-ui
         if: ${{ ! env.PASS_UI_TAG_EXISTS }}
-        run: docker push ghcr.io/eclipse-pass/pass-ui:$NEXT
+        run: docker push "ghcr.io/eclipse-pass/pass-ui:$NEXT"
 
       - name: Push the commits and tags ~ pass-ui
         if: ${{ ! env.PASS_UI_TAG_EXISTS }}
-        run: cd combined/pass-ui && git push --atomic origin main --force $RELEASE
+        env:
+          GIT_PAT: ${{ secrets.JAVA_RELEASE_PAT }}
+        run: cd combined/pass-ui && git push --atomic origin main "refs/tags/$RELEASE"
 
       - name: Create GitHub main release ~ pass-ui
         if: ${{ ! env.PASS_UI_TAG_EXISTS }}
         run: |
           gh release create "$RELEASE" --repo=eclipse-pass/pass-ui --generate-notes
-          gh release upload "$RELEASE" --repo=eclipse-pass/pass-ui pass-ui-$RELEASE-cyclonedx-sbom.json
+          gh release upload "$RELEASE" --repo=eclipse-pass/pass-ui "pass-ui-$RELEASE-cyclonedx-sbom.json"
         env:
           GITHUB_TOKEN: ${{ secrets.JAVA_RELEASE_PAT }}
 
@@ -268,7 +337,9 @@ jobs:
 
       - name: Push the commits and tags ~ pass-acceptance-testing
         if: ${{ ! env.PASS_ACCPT_TEST_TAG_EXISTS }}
-        run: cd combined/pass-acceptance-testing && git push --atomic origin main --force $RELEASE
+        env:
+          GIT_PAT: ${{ secrets.JAVA_RELEASE_PAT }}
+        run: cd combined/pass-acceptance-testing && git push --atomic origin main "refs/tags/$RELEASE"
 
       - name: Create GitHub main release ~ pass-acceptance-testing
         if: ${{ ! env.PASS_ACCPT_TEST_TAG_EXISTS }}
@@ -283,7 +354,7 @@ jobs:
           cd combined/pass-docker
           sed -i "/^PASS_VERSION/s/.*/PASS_VERSION=$RELEASE/" .env
           git commit --allow-empty -am "Update version to $RELEASE"
-          git tag --force $RELEASE
+          git tag "$RELEASE"
 
       - name: Set Snapshot/commit ~ pass-docker
         if: ${{ ! env.PASS_DOCKER_TAG_EXISTS }}
@@ -294,7 +365,9 @@ jobs:
 
       - name: Push the commits and tags ~ pass-docker
         if: ${{ ! env.PASS_DOCKER_TAG_EXISTS }}
-        run: cd combined/pass-docker && git push --atomic origin main --force $RELEASE
+        env:
+          GIT_PAT: ${{ secrets.JAVA_RELEASE_PAT }}
+        run: cd combined/pass-docker && git push --atomic origin main "refs/tags/$RELEASE"
 
       - name: Create GitHub main release ~ pass-docker
         if: ${{ ! env.PASS_DOCKER_TAG_EXISTS }}
@@ -309,8 +382,9 @@ jobs:
           git checkout main
           git pull origin main
           git merge -m "Release $RELEASE Merge" origin/development
-          git tag --force $RELEASE
-          git push --atomic origin main --force $RELEASE
+          git tag "$RELEASE"
+          git push --atomic origin main "refs/tags/$RELEASE"
           gh release create "$RELEASE" --repo=eclipse-pass/pass-documentation --generate-notes
         env:
           GITHUB_TOKEN: ${{ secrets.JAVA_RELEASE_PAT }}
+          GIT_PAT: ${{ secrets.JAVA_RELEASE_PAT }}

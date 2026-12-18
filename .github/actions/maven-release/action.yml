@@ -15,7 +15,12 @@ runs:
       shell: bash
       working-directory: ${{ inputs.repodir }}      
       run: |
-        echo "ARTIFACT=`mvn help:evaluate -Dexpression=project.artifactId -q -DforceStdout`" >> $GITHUB_ENV
+        artifact="$(mvn help:evaluate -Dexpression=project.artifactId -q -DforceStdout)"
+        if ! [[ "$artifact" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::The artifactId read from the POM is not a plain name"
+          exit 1
+        fi
+        echo "ARTIFACT=$artifact" >> "$GITHUB_ENV"
 
       # Build and deploy to sonatype if the release does not already exist.
       # Attempt to handle case of Sonatype failing to close the repository, but still succeeding

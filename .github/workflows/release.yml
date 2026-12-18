@@ -40,17 +40,70 @@ on:
         description: 'Images to push'
         required: false
         type: string
+    secrets:
+      CENTRAL_SONATYPE_TOKEN_USERNAME:
+        description: 'Sonatype token user name'
+        required: false
+      CENTRAL_SONATYPE_TOKEN_PASSWORD:
+        description: 'Sonatype token password'
+        required: false
+      MAVEN_GPG_KEY:
+        description: 'GPG private key used to sign artifacts'
+        required: false
+      MAVEN_GPG_PASSPHRASE:
+        description: 'Passphrase of the GPG key'
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the commits and tag, create the release
+      packages: write # push images to GHCR
     env:
       RELEASE: ${{ inputs.releaseversion }}
       NEXT: ${{ inputs.nextversion }}
       IMAGES: ${{ inputs.images }}
     steps:
+      - name: Validate inputs
+        run: |
+          release_re='^[0-9]+\.[0-9]+\.[0-9]+(-RC[0-9]+)?$'
+          next_re='^[0-9]+\.[0-9]+\.[0-9]+(-RC[0-9]+|-SNAPSHOT)?$'
+          image_re='^ghcr\.io/eclipse-pass/[a-z0-9]+([._-][a-z0-9]+)*$'
+          if ! [[ "$RELEASE" =~ $release_re ]]; then
+            echo "::error::releaseversion must look like 2.2.0 or 2.2.0-RC1"
+            exit 1
+          fi
+          if ! [[ "$NEXT" =~ $next_re ]]; then
+            echo "::error::nextversion must look like 2.3.0-SNAPSHOT, 2.2.0-RC2 or 2.3.0"
+            exit 1
+          fi
+          set -f
+          for name in $IMAGES; do
+            if ! [[ "$name" =~ $image_re ]]; then
+              echo "::error::Each image must look like ghcr.io/eclipse-pass/NAME"
+              exit 1
+            fi
+          done
+
+      # Credentials stay persisted because this job pushes the commits and tag.
       - name: Checkout latest code
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      # Release guard. Fails if the release tag already exists on the remote
+      # (git ls-remote exit 0 = exists, 2 = absent, anything else is an error and also fails).
+      - name: Check that the release tag does not exist
+        run: |
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/$RELEASE" > /dev/null 2>&1 || rc=$?
+          case "$rc" in
+            0) echo "::error::Tag $RELEASE already exists in this repository"; exit 1 ;;
+            2) echo "Tag $RELEASE does not exist yet" ;;
+            *) echo "::error::Could not check tags (git exit code $rc)"; exit 1 ;;
+          esac
 
       - name: Setup Java & Maven
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -74,11 +127,11 @@ jobs:
       - name: Set the release version, commit the change, and tag it
         run: |
           mvn -B -ntp clean install -DskipTests -DskipITs
-          mvn versions:update-parent -DskipResolution=true -DparentVersion=$RELEASE
+          mvn versions:update-parent -DskipResolution=true -DparentVersion="$RELEASE"
           mvn versions:update-child-modules
           mvn versions:update-child-modules
           git commit -am "Update version to $RELEASE"
-          git tag $RELEASE
+          git tag "$RELEASE"
 
       - name: Release Java modules
         uses: eclipse-pass/main/.github/actions/maven-release@main
@@ -89,7 +142,7 @@ jobs:
 
       - name: Set the next dev version and commit the change
         run: |
-          mvn versions:update-parent -DskipResolution=true -DallowSnapshots=true -DparentVersion=$NEXT
+          mvn versions:update-parent -DskipResolution=true -DallowSnapshots=true -DparentVersion="$NEXT"
           mvn versions:update-child-modules
           mvn versions:update-child-modules
           git commit -am "Update version to $NEXT"
@@ -111,16 +164,17 @@ jobs:
 
       - name: Push Docker images to GHCR
         run: |
+          set -f
           for name in $IMAGES
           do
-            docker push $name:$RELEASE
-            docker push $name:$NEXT
+            docker push "$name:$RELEASE"
+            docker push "$name:$NEXT"
           done
 
       - name: Push the commits and tags
         run: |
           git push origin
-          git push origin --tags
+          git push origin "refs/tags/$RELEASE"
 
       - name: Create GitHub release
         run: |

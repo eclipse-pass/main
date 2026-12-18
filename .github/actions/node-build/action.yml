@@ -28,7 +28,16 @@ runs:
         ENV_FILE_PATH: ${{ inputs.env_path }}
         CREATE_SBOM: ${{ inputs.create_sbom }}
       run: |
-        export $(grep -v '^[#|SIGNING|PASS_CORE_POLICY]' $ENV_FILE_PATH | xargs -d '\n')
+        # Only plain NAME=value lines are exported. Anything else in the file fails the build
+        # (the line is not printed). The grep pattern is unchanged from before.
+        while IFS= read -r line; do
+          [ -z "$line" ] && continue
+          if ! [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*$ ]]; then
+            echo "::error::Unexpected line in the env file"
+            exit 1
+          fi
+          export "$line"
+        done < <(grep -v '^[#|SIGNING|PASS_CORE_POLICY]' "$ENV_FILE_PATH" || true)
         pnpm install --frozen-lockfile
         pnpm run build
         if [ "$CREATE_SBOM" == "true" ]; then

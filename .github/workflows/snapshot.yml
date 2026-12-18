@@ -11,18 +11,54 @@ on:
         description: 'Images to push'
         required: false
         type: string
+    secrets:
+      CENTRAL_SONATYPE_TOKEN_USERNAME:
+        description: 'Sonatype token user name'
+        required: false
+      CENTRAL_SONATYPE_TOKEN_PASSWORD:
+        description: 'Sonatype token password'
+        required: false
+      MAVEN_GPG_KEY:
+        description: 'GPG private key used to sign artifacts'
+        required: false
+      MAVEN_GPG_PASSPHRASE:
+        description: 'Passphrase of the GPG key'
+        required: false
+      SONAR_TOKEN:
+        description: 'SonarCloud token'
+        required: false
   push:
     branches:
       - 'main'
 
+permissions:
+  contents: read
+
 jobs:
   snapshot:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push images to GHCR
     steps:
+      - name: Validate images input
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          image_re='^ghcr\.io/eclipse-pass/[a-z0-9]+([._-][a-z0-9]+)*$'
+          set -f
+          for name in $IMAGES; do
+            if ! [[ "$name" =~ $image_re ]]; then
+              echo "::error::Each image must look like ghcr.io/eclipse-pass/NAME"
+              exit 1
+            fi
+          done
+
       - name: Checkout latest code
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Java & Maven
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -40,7 +76,14 @@ jobs:
 
       - name: Get project version from POM
         id: project_version
-        run: echo "VERSION=`mvn help:evaluate -Dexpression=project.version -q -DforceStdout`" >> $GITHUB_OUTPUT
+        run: |
+          version="$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)"
+          # The version becomes an image tag, so it must fit the Docker tag grammar.
+          if ! [[ "$version" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::The project version read from the POM is not a valid version string"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_OUTPUT"
 
       # Only execute for -SNAPSHOT versions
       - name: Publish SNAPSHOT
@@ -64,6 +107,7 @@ jobs:
           IMAGES: ${{ inputs.images }}
           VERSION: ${{ steps.project_version.outputs.version }}
         run: |
+          set -f
           for name in $IMAGES
           do
             docker push "$name:$VERSION"

@@ -16,6 +16,7 @@ jobs:
       DEVELOPMENT_BRANCH: development
 
     steps:
+      # Credentials stay persisted because this job pushes the merge.
       - name: Checkout Development ( ${{env.DEVELOPMENT_BRANCH}} )
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -31,6 +32,6 @@ jobs:
 
       - name: Execute production merge
         run: |
-          git checkout $MAIN_BRANCH
-          git merge $DEVELOPMENT_BRANCH
-          git push --atomic origin $MAIN_BRANCH
+          git checkout "$MAIN_BRANCH"
+          git merge "$DEVELOPMENT_BRANCH"
+          git push --atomic origin "$MAIN_BRANCH"
